@@ -1,6 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 3000);
@@ -11,6 +12,249 @@ const MAX_BODY = 24_000;
 const WINDOW_MS = 10 * 60 * 1000;
 const LIMIT = 20;
 const requests = new Map();
+const CLASSROOM_DATA_DIR = path.join(ROOT, '.data');
+const CLASSROOM_DATA_FILE = path.join(CLASSROOM_DATA_DIR, 'classrooms.json');
+const inviteAlphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+let classroomDb = { classrooms: [] };
+try {
+  fs.mkdirSync(CLASSROOM_DATA_DIR, { recursive: true });
+  if (fs.existsSync(CLASSROOM_DATA_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(CLASSROOM_DATA_FILE, 'utf8'));
+    if (Array.isArray(parsed.classrooms)) classroomDb = parsed;
+  }
+} catch (error) {
+  console.error('Classroom data initialization failed:', error.message);
+}
+
+function saveClassrooms() {
+  fs.mkdirSync(CLASSROOM_DATA_DIR, { recursive: true });
+  const temporary = `${CLASSROOM_DATA_FILE}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(classroomDb, null, 2), { mode: 0o600 });
+  fs.renameSync(temporary, CLASSROOM_DATA_FILE);
+}
+
+function migrateClassroomStore() {
+  let changed = false;
+  for (const classroom of classroomDb.classrooms) {
+    if (classroom.inviteCode && !classroom.inviteCodeHash) {
+      classroom.inviteCodeHash = hashSecret(classroom.inviteCode).toString('hex');
+      delete classroom.inviteCode;
+      changed = true;
+    }
+    for (const student of classroom.students || []) {
+      if (typeof student.shareActivities !== 'boolean') {
+        student.shareActivities = false;
+        student.activities = [];
+        student.lastActive = student.joinedAt;
+        changed = true;
+      }
+    }
+  }
+  if (changed) saveClassrooms();
+}
+migrateClassroomStore();
+
+function randomInviteCode() {
+  let code = '';
+  for (let i = 0; i < 8; i += 1) code += inviteAlphabet[crypto.randomInt(inviteAlphabet.length)];
+  return code;
+}
+
+function hashSecret(value) { return crypto.createHash('sha256').update(String(value || '')).digest(); }
+
+function matchesSecret(candidate, expectedHash) {
+  if (typeof candidate !== 'string' || !candidate || !expectedHash) return false;
+  const actual = hashSecret(candidate);
+  let expected;
+  try { expected = Buffer.from(expectedHash, 'hex'); } catch { return false; }
+  return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+function bearerToken(req) {
+  const header = req.headers.authorization || '';
+  return header.startsWith('Bearer ') ? header.slice(7) : '';
+}
+
+function publicClassroom(classroom) {
+  return { id: classroom.id, name: classroom.name, grade: classroom.grade, createdAt: classroom.createdAt, studentCount: classroom.students.length };
+}
+
+function publicStudentClassroom(classroom) {
+  return { id: classroom.id, name: classroom.name, grade: classroom.grade, createdAt: classroom.createdAt };
+}
+
+function publicStudentRecord(student) {
+  const optedIn = student.shareActivities === true;
+  const recentActivity = optedIn ? (student.activities?.at(-1) || null) : null;
+  const lastActive = student.lastActive || student.joinedAt;
+  const recentlyActive = optedIn && Date.now() - Date.parse(lastActive) < 5 * 60 * 1000;
+  return { alias: student.alias, joinedAt: student.joinedAt, shareActivities: optedIn, activityCount: optedIn ? (student.activities?.length || 0) : 0, recentActivity: recentActivity ? { type: recentActivity.type, label: recentActivity.label, at: recentActivity.at } : null, recentlyActive };
+}
+
+function findClassroom(id) { return classroomDb.classrooms.find(item => item.id === id); }
+function matchesInviteCode(classroom, code) { return classroom.inviteCodeHash ? matchesSecret(code, classroom.inviteCodeHash) : classroom.inviteCode === code; }
+
+async function handleClassroomCreate(req, res) {
+  if (!takeRateLimit(scopedRateKey(req, 'class-create'))) return sendJson(res, 429, { error: '학급 생성 요청이 잠시 많습니다. 잠시 뒤 다시 시도해 주세요.' });
+  try {
+    const body = await readJson(req);
+    const name = cleanText(body.name, 60);
+    const grade = ['초등', '중등', '고등'].includes(body.grade) ? body.grade : '';
+    if (!name) return sendJson(res, 400, { error: '학급 이름을 입력해 주세요.' });
+    if (!grade) return sendJson(res, 400, { error: '학년을 선택해 주세요.' });
+    if (classroomDb.classrooms.length >= 500) return sendJson(res, 429, { error: '시연 학급 개수가 한도에 도달했어요.' });
+    let inviteCode = randomInviteCode();
+    while (classroomDb.classrooms.some(item => matchesInviteCode(item, inviteCode))) inviteCode = randomInviteCode();
+    const ownerToken = crypto.randomBytes(32).toString('base64url');
+    const classroom = { id: `class-${crypto.randomUUID()}`, name, grade, inviteCodeHash: hashSecret(inviteCode).toString('hex'), ownerTokenHash: hashSecret(ownerToken).toString('hex'), createdAt: new Date().toISOString(), students: [] };
+    classroomDb.classrooms.push(classroom);
+    saveClassrooms();
+    return sendJson(res, 201, { classroom: { ...publicClassroom(classroom), inviteCode }, ownerToken, demoOnly: true });
+  } catch (error) {
+    if (error.status) return sendJson(res, error.status, { error: error.message });
+    console.error('Classroom creation failed:', error.message);
+    return sendJson(res, 500, { error: '학급을 만들지 못했어요. 다시 시도해 주세요.' });
+  }
+}
+
+async function handleClassroomJoin(req, res) {
+  if (!takeRateLimit(scopedRateKey(req, 'class-join'))) return sendJson(res, 429, { error: '초대 코드 확인 요청이 잠시 많습니다. 조금 뒤 다시 시도해 주세요.' });
+  try {
+    const body = await readJson(req);
+    const inviteCode = cleanText(body.inviteCode, 12).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-HJ-NP-Z2-9]{8}$/.test(inviteCode)) return sendJson(res, 400, { error: '초대 코드는 영어 대문자와 숫자 8자리예요.' });
+    const classroom = classroomDb.classrooms.find(item => matchesInviteCode(item, inviteCode));
+    if (!classroom) return sendJson(res, 404, { error: '초대 코드를 찾을 수 없어요. 선생님께 코드를 다시 확인해 주세요.' });
+    const priorToken = cleanText(body.existingMemberToken, 160);
+    const existing = priorToken ? classroom.students.find(item => matchesSecret(priorToken, item.memberTokenHash)) : null;
+    if (existing) {
+      const shareActivities = body.shareActivities === true;
+      existing.shareActivities = shareActivities;
+      if (!shareActivities) { existing.activities = []; existing.lastActive = existing.joinedAt; }
+      else existing.lastActive = new Date().toISOString();
+      saveClassrooms();
+      return sendJson(res, 200, { classroom: publicStudentClassroom(classroom), student: { alias: existing.alias, joinedAt: existing.joinedAt, shareActivities }, memberToken: priorToken, demoOnly: true });
+    }
+    if (classroom.students.length >= 80) return sendJson(res, 409, { error: '이 시연 학급은 최대 80명까지 참여할 수 있어요.' });
+    const memberToken = crypto.randomBytes(32).toString('base64url');
+    const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const now = new Date().toISOString();
+    const shareActivities = body.shareActivities === true;
+    const student = { id: crypto.randomUUID(), alias: `배움친구-${suffix}`, memberTokenHash: hashSecret(memberToken).toString('hex'), joinedAt: now, lastActive: now, shareActivities, activities: [] };
+    classroom.students.push(student);
+    if (priorToken) {
+      for (const previousClassroom of classroomDb.classrooms) {
+        if (previousClassroom.id === classroom.id) continue;
+        previousClassroom.students = previousClassroom.students.filter(item => !matchesSecret(priorToken, item.memberTokenHash));
+      }
+    }
+    saveClassrooms();
+    return sendJson(res, 201, { classroom: publicStudentClassroom(classroom), student: { alias: student.alias, joinedAt: student.joinedAt, shareActivities }, memberToken, demoOnly: true });
+  } catch (error) {
+    if (error.status) return sendJson(res, error.status, { error: error.message });
+    console.error('Classroom join failed:', error.message);
+    return sendJson(res, 500, { error: '학급 참여를 완료하지 못했어요. 다시 시도해 주세요.' });
+  }
+}
+
+async function handleClassroomActivity(req, res, classroomId) {
+  if (!takeRateLimit(scopedRateKey(req, 'class-activity'))) return sendJson(res, 429, { error: '활동 기록 요청이 잠시 많습니다.' });
+  try {
+    const body = await readJson(req);
+    const classroom = findClassroom(classroomId);
+    if (!classroom) return sendJson(res, 404, { error: '학급을 찾을 수 없습니다.' });
+    const token = bearerToken(req);
+    const student = classroom.students.find(item => matchesSecret(token, item.memberTokenHash));
+    if (!student) return sendJson(res, 403, { error: '이 학급의 학생 참여 권한을 확인할 수 없습니다.' });
+    if (student.shareActivities !== true) return sendJson(res, 403, { error: '활동 종류 공유에 동의하지 않아 기록은 전송하지 않습니다.' });
+    const allowedTypes = { quiz: '질문 퀘스트 참여', inquiry: '탐구 단계 완료', reflection: '성찰 기록 완료', resource: '자료 살펴보기' };
+    const type = String(body.type || '');
+    if (!Object.hasOwn(allowedTypes, type)) return sendJson(res, 400, { error: '허용된 활동 유형이 아닙니다.' });
+    const now = new Date().toISOString();
+    student.lastActive = now;
+    student.activities.push({ type, label: allowedTypes[type], at: now });
+    student.activities = student.activities.slice(-30);
+    saveClassrooms();
+    return sendJson(res, 200, { success: true, activityCount: student.activities.length });
+  } catch (error) {
+    if (error.status) return sendJson(res, error.status, { error: error.message });
+    console.error('Classroom activity sync failed:', error.message);
+    return sendJson(res, 500, { error: '활동 기록을 저장하지 못했어요.' });
+  }
+}
+
+async function handleClassroomSharing(req, res, classroomId) {
+  if (!takeRateLimit(scopedRateKey(req, 'class-sharing'))) return sendJson(res, 429, { error: '공유 설정 요청이 잠시 많습니다.' });
+  try {
+    const body = await readJson(req);
+    const classroom = findClassroom(classroomId);
+    if (!classroom) return sendJson(res, 404, { error: '학급을 찾을 수 없습니다.' });
+    const student = classroom.students.find(item => matchesSecret(bearerToken(req), item.memberTokenHash));
+    if (!student) return sendJson(res, 403, { error: '학생 참여 권한을 확인할 수 없습니다.' });
+    student.shareActivities = body.shareActivities === true;
+    if (!student.shareActivities) {
+      student.activities = [];
+      student.lastActive = student.joinedAt;
+    } else {
+      student.lastActive = new Date().toISOString();
+    }
+    saveClassrooms();
+    return sendJson(res, 200, { success: true, shareActivities: student.shareActivities });
+  } catch (error) {
+    if (error.status) return sendJson(res, error.status, { error: error.message });
+    console.error('Classroom sharing preference update failed:', error.message);
+    return sendJson(res, 500, { error: '공유 설정을 저장하지 못했어요.' });
+  }
+}
+
+async function handleClassroomRead(req, res, classroomId) {
+  if (!takeRateLimit(scopedRateKey(req, 'class-read'))) return sendJson(res, 429, { error: '학급 정보 요청이 잠시 많습니다.' });
+  const classroom = findClassroom(classroomId);
+  if (!classroom) return sendJson(res, 404, { error: '학급을 찾을 수 없습니다.' });
+  const students = classroom.students || [];
+  if (matchesSecret(bearerToken(req), classroom.ownerTokenHash)) {
+    return sendJson(res, 200, { classroom: publicClassroom(classroom), students: students.map(publicStudentRecord), demoOnly: true });
+  }
+  const member = students.find(item => matchesSecret(bearerToken(req), item.memberTokenHash));
+  if (member) return sendJson(res, 200, { classroom: publicStudentClassroom(classroom), student: publicStudentRecord(member), demoOnly: true });
+  return sendJson(res, 403, { error: '학급 조회 권한이 없습니다.' });
+}
+
+async function handleClassroomDelete(req, res, classroomId) {
+  if (!takeRateLimit(scopedRateKey(req, 'class-delete'))) return sendJson(res, 429, { error: '학급 관리 요청이 잠시 많습니다.' });
+  const classroom = findClassroom(classroomId);
+  if (!classroom) return sendJson(res, 404, { error: '학급을 찾을 수 없습니다.' });
+  if (!matchesSecret(bearerToken(req), classroom.ownerTokenHash)) return sendJson(res, 403, { error: '이 학급을 관리할 권한이 없습니다.' });
+  classroomDb.classrooms = classroomDb.classrooms.filter(item => item.id !== classroomId);
+  saveClassrooms();
+  return sendJson(res, 200, { success: true });
+}
+
+function getClassroomAggregateSummary() {
+  const classes = classroomDb.classrooms;
+  const students = classes.flatMap(classroom => classroom.students || []);
+  const optedIn = students.filter(student => student.shareActivities === true);
+  const activities = optedIn.flatMap(student => student.activities || []);
+  const activityTypes = activities.reduce((counts, activity) => { counts[activity.type] = (counts[activity.type] || 0) + 1; return counts; }, {});
+  for (const type of Object.keys(activityTypes)) if (activityTypes[type] < 5) activityTypes[type] = null;
+  return {
+    demoOnly: true,
+    source: '프로젝트 서버 로컬 시연 저장소 · 학급/개인 식별 목록 미포함',
+    generatedAt: new Date().toISOString(),
+    classrooms: classes.length,
+    pseudonymousMembers: students.length >= 5 ? students.length : null,
+    optedInMembers: optedIn.length >= 5 ? optedIn.length : null,
+    activities: activities.length >= 5 ? activities.length : null,
+    activityTypes,
+    privacyThreshold: 5,
+    byGrade: classes.reduce((counts, classroom) => { counts[classroom.grade] = (counts[classroom.grade] || 0) + 1; return counts; }, {})
+  };
+}
+
+function handleTestAdminSummary(req, res) {
+  if (!takeRateLimit(scopedRateKey(req, 'test-admin-summary'))) return sendJson(res, 429, { error: '시연 집계 요청이 잠시 많습니다.' });
+  return sendJson(res, 200, getClassroomAggregateSummary());
+}
 
 const mime = {
   '.html': 'text/html; charset=utf-8',
@@ -45,6 +289,8 @@ function takeRateLimit(ip) {
   current.count += 1;
   return true;
 }
+
+function scopedRateKey(req, scope) { return `${scope}:${req.socket.remoteAddress || 'unknown'}`; }
 
 function readJson(req) {
   return new Promise((resolve, reject) => {
@@ -742,7 +988,8 @@ function serveStatic(req, res) {
   const pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
   const requested = pathname === '/' ? '/index.html' : pathname;
   const fullPath = path.resolve(ROOT, `.${requested}`);
-  if (!fullPath.startsWith(`${ROOT}${path.sep}`) || fullPath === path.join(ROOT, 'server.js') || fullPath === path.join(ROOT, 'package.json') || path.basename(fullPath).startsWith('.')) {
+  const relativePath = path.relative(ROOT, fullPath);
+  if (!fullPath.startsWith(`${ROOT}${path.sep}`) || fullPath === path.join(ROOT, 'server.js') || fullPath === path.join(ROOT, 'package.json') || relativePath.split(path.sep).some(part => part.startsWith('.'))) {
     res.writeHead(404); return res.end('Not found');
   }
   fs.readFile(fullPath, (error, file) => {
@@ -757,6 +1004,18 @@ function serveStatic(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  const pathname = new URL(req.url, 'http://localhost').pathname;
+  if (pathname === '/api/test-admin/summary' && req.method === 'GET') return void handleTestAdminSummary(req, res);
+  if (pathname === '/api/test-admin/summary' && req.method === 'GET') return void sendJson(res, 200, getClassroomAggregateSummary());
+  if (pathname === '/api/classrooms' && req.method === 'POST') return void handleClassroomCreate(req, res);
+  if (pathname === '/api/classrooms/join' && req.method === 'POST') return void handleClassroomJoin(req, res);
+  const classroomActivity = pathname.match(/^\/api\/classrooms\/([^/]+)\/activity$/);
+  if (classroomActivity && req.method === 'POST') return void handleClassroomActivity(req, res, classroomActivity[1]);
+  const classroomSharing = pathname.match(/^\/api\/classrooms\/([^/]+)\/sharing$/);
+  if (classroomSharing && req.method === 'PUT') return void handleClassroomSharing(req, res, classroomSharing[1]);
+  const classroomRead = pathname.match(/^\/api\/classrooms\/([^/]+)$/);
+  if (classroomRead && req.method === 'GET') return void handleClassroomRead(req, res, classroomRead[1]);
+  if (classroomRead && req.method === 'DELETE') return void handleClassroomDelete(req, res, classroomRead[1]);
   if (req.url === '/api/tutor' && req.method === 'POST') return void handleTutor(req, res);
   if (req.url === '/api/inquiry' && req.method === 'POST') return void handleInquiry(req, res);
   if (req.url === '/api/quiz' && req.method === 'POST') return void handleQuiz(req, res);
