@@ -1,6 +1,0 @@
-{
-  "name": "다과 주문 수합기",
-  "description": "회의 및 행사를 위한 다과 주문 수합 및 총 주문 수량/금액 집계 서비스",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
