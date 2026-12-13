@@ -1,0 +1,15 @@
+{
+  "sessions": [
+    {
+      "id": "default-session",
+      "title": "8월 정기 회의 다과 주문",
+      "description": "부서 회의 및 티타임을 위한 다과 주문 수합입니다.",
+      "organizer": "총무팀 홍길동",
+      "targetDate": "2026-12-13",
+      "budgetPerPerson": 15000,
+      "isActive": true,
+      "createdAt": "2026-12-13T06:42:45.949Z"
+    }
+  ],
+  "orders": []
+}
