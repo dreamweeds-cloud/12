@@ -581,16 +581,6 @@ function quizHintFallback(role, level, grade, body = {}) {
   return { title: hasAnswer ? '선택한 생각을 한 번 더 살펴봐요' : '작은 질문부터 생각을 풀어봐요', notice: hasAnswer ? `선택한 답: “${choice}” · 이 답을 틀렸다고 판단하지 않고, 생각의 이유를 더 자세히 살펴봅니다.` : '아직 고르지 않아도 괜찮아요. 정답은 보여주지 않고, 생각을 시작할 질문만 드릴게요.', cues: templates[role] || templates.student, nextQuestion: '세 가지 중 하나만 생각해도 충분해요. 떠오른 근거나 관점을 답 선택 이유에 연결해 보세요.', personalized: false };
 }
 
-function parseQuizScaffold(content, role, level, grade, body) {
-  const candidate = String(content || '').trim().match(/\{[\s\S]*\}/)?.[0];
-  try {
-    const value = JSON.parse(candidate || '');
-    const cues = Array.isArray(value.cues) ? value.cues.slice(0, 3).map(item => cleanText(item, 280)).filter(Boolean) : [];
-    if (cues.length === 3) return { title: cleanText(value.title, 80) || '생각을 풀어보는 질문', notice: cleanText(value.notice, 300) || '정답은 공개하지 않아요. 작은 단서부터 살펴보세요.', cues, nextQuestion: cleanText(value.nextQuestion, 280) || '떠오른 내용을 선택 이유에 적어보세요.', personalized: true };
-  } catch {}
-  return quizHintFallback(role, level, grade, body);
-}
-
 function quizFeedbackFallback(role, choice, reason, thinking) {
   const focus = {
     student: '내가 본 단서와 확인할 자료, 다른 사람의 관점',
